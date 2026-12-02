@@ -1,0 +1,1309 @@
+#include <Wire.h>
+#include <SPI.h>
+#include <SD.h>
+#include <Preferences.h>
+#include <VL53L0X.h>
+#include <Adafruit_BNO08x.h>
+
+constexpr uint32_t I2C_HZ = 100000;
+
+constexpr float ACT_MIN_MM = 3.0;
+constexpr float ACT_MAX_MM = 47.0;
+
+constexpr int ACT_RAW_0MM = 0;
+constexpr int ACT_RAW_50MM = 255;
+
+constexpr long DEFAULT_MAX_OPEN = 1500;
+
+constexpr float TOF_FACE_R = 34.5;
+constexpr int TOF_ANGLE[4] = {45, 135, 225, 315};
+constexpr int TOF_SAMPLES = 3;
+
+constexpr float FAULT_MM = 3.0;
+constexpr float DIA_MM = 4.0;
+constexpr float SLOPE_DEG = 5.0;
+constexpr float TURN_DEG = 10.0;
+
+constexpr float BAT_WARN = 7.0;
+constexpr float BAT_STOP = 6.6;
+constexpr float BAT_NONE = 3.0;
+
+constexpr int AUTO_WALK_STEPS = 0;
+
+constexpr unsigned long LEG_TIMEOUT_MS = 4000;
+constexpr unsigned long STALL_GRACE_MS = 300;
+constexpr unsigned long STALL_WIN_MS = 100;
+constexpr uint32_t STALL_EDGES = 4;
+
+constexpr uint8_t PCF_HEAD = 0x23, PCF_TAIL = 0x27, PCF_ADC = 0x48;
+constexpr uint8_t TOF_ADDR0 = 0x30;
+constexpr int ENC_PIN_A[2] = {D0, D2};
+constexpr int ENC_PIN_B[2] = {D1, D3};
+constexpr int SD_CS = 21;
+
+enum { HEAD = 0, TAIL = 1, ACT = 2 };
+
+constexpr const char* ANAME[2] = {"head", "tail"};
+
+Preferences prefs;
+VL53L0X tof[4];
+bool tofOk[4] = {false, false, false, false};
+float tofOffset[4] = {0, 0, 0, 0};
+int tofPair[4] = {-1, -1, -1, -1};
+
+Adafruit_BNO08x bno(-1);
+sh2_SensorValue_t imuVal;
+bool imuOk = false;
+float yawDeg = NAN, pitchDeg = NAN, rollDeg = NAN;
+
+uint8_t headByte = 0xFF;
+uint8_t tailByte = 0xFF;
+
+volatile uint32_t encEdges[2] = {0, 0};
+long legPos[2] = {0, 0};
+bool homed[2] = {false, false};
+bool gripped[2] = {false, false};
+long gripCount[2] = {-1, -1};
+
+int openFwd[2] = {-1, -1};
+long maxOpen[2] = {DEFAULT_MAX_OPEN, DEFAULT_MAX_OPEN};
+bool actExtendFwd = true;
+float pipeNominal = 0;
+
+constexpr int CAL_MAX = 6;
+int calN[2] = {0, 0};
+long calCnt[2][CAL_MAX];
+float calDia[2][CAL_MAX];
+
+bool sdOk = false;
+bool watchOn = false;
+bool stopNow = false;
+
+long stepNo = 0;
+float distMM = 0;
+float autoSum = 0;
+int autoN = 0;
+float prevPitch = NAN, prevYaw = NAN;
+
+enum Res { MV_OK, MV_STALL, MV_LIMIT, MV_TIMEOUT, MV_ABORT, MV_I2C };
+
+constexpr const char* RNAME[] = {"ok", "stall", "limit", "timeout", "stopped", "I2C error"};
+
+Res actMoveTo(float target, bool allowFlip = true);
+float tofRead(int i, bool raw = false, int samples = TOF_SAMPLES);
+
+void IRAM_ATTR isrHead() {
+  encEdges[HEAD] = encEdges[HEAD] + 1;
+}
+
+void IRAM_ATTR isrTail() {
+  encEdges[TAIL] = encEdges[TAIL] + 1;
+}
+
+bool devPresent(uint8_t a) {
+  Wire.beginTransmission(a);
+  return Wire.endTransmission() == 0;
+}
+
+bool pcfWrite(uint8_t addr, uint8_t b) {
+  Wire.beginTransmission(addr);
+  Wire.write(b);
+  return Wire.endTransmission() == 0;
+}
+
+void setInputs(uint8_t& b, int in1Bit, int in2Bit, int cmd) {
+  b |= (1 << in1Bit) | (1 << in2Bit);
+  if (cmd > 0) {
+    b &= ~(1 << in2Bit);
+  }
+  if (cmd < 0) {
+    b &= ~(1 << in1Bit);
+  }
+}
+
+bool drive(int m, int cmd) {
+  if (m == HEAD) {
+    setInputs(headByte, 1, 0, cmd);
+    return pcfWrite(PCF_HEAD, headByte);
+  }
+  if (m == TAIL) {
+    setInputs(tailByte, 2, 3, cmd);
+    return pcfWrite(PCF_TAIL, tailByte);
+  }
+  setInputs(tailByte, 1, 0, cmd);
+  return pcfWrite(PCF_TAIL, tailByte);
+}
+
+void allStop() {
+  drive(HEAD, 0);
+  drive(TAIL, 0);
+  drive(ACT, 0);
+}
+
+bool abortCheck() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c != '\r' && c != '\n' && c != ' ') {
+      stopNow = true;
+    }
+  }
+  return stopNow;
+}
+
+int readAdc(uint8_t ch) {
+  Wire.beginTransmission(PCF_ADC);
+  Wire.write(ch & 0x03);
+  if (Wire.endTransmission() != 0) {
+    return -1;
+  }
+  if (Wire.requestFrom(PCF_ADC, (uint8_t)2) != 2) {
+    return -1;
+  }
+  Wire.read();
+  return Wire.read();
+}
+
+float actMM() {
+  int s = 0;
+  for (int i = 0; i < 2; i++) {
+    int r = readAdc(0);
+    if (r < 0) {
+      return NAN;
+    }
+    s += r;
+  }
+  return (s / 2.0 - ACT_RAW_0MM) * 50.0 / (ACT_RAW_50MM - ACT_RAW_0MM);
+}
+
+float batteryV() {
+  int r = readAdc(1);
+  if (r < 0) {
+    return NAN;
+  }
+  return r / 256.0 * 3.3 * (100.0 + 47.0) / 47.0;
+}
+
+float wrap180(float a) {
+  while (a > 180) {
+    a -= 360;
+  }
+  while (a < -180) {
+    a += 360;
+  }
+  return a;
+}
+
+void loadSettings() {
+  prefs.begin("sppiro", true);
+  for (int a = 0; a < 2; a++) {
+    char k[12];
+    sprintf(k, "open%d", a);
+    openFwd[a] = prefs.getInt(k, -1);
+    sprintf(k, "max%d", a);
+    maxOpen[a] = prefs.getLong(k, DEFAULT_MAX_OPEN);
+    sprintf(k, "caln%d", a);
+    calN[a] = prefs.getInt(k, 0);
+    if (calN[a] > CAL_MAX) {
+      calN[a] = 0;
+    }
+    for (int i = 0; i < calN[a]; i++) {
+      sprintf(k, "cc%d_%d", a, i);
+      calCnt[a][i] = prefs.getLong(k, 0);
+      sprintf(k, "cd%d_%d", a, i);
+      calDia[a][i] = prefs.getFloat(k, 0);
+    }
+  }
+  actExtendFwd = prefs.getBool("actfwd", true);
+  pipeNominal = prefs.getFloat("pipe", 0);
+  for (int i = 0; i < 4; i++) {
+    char k[8];
+    sprintf(k, "tofo%d", i);
+    tofOffset[i] = prefs.getFloat(k, 0);
+  }
+  prefs.end();
+}
+
+void saveCal(int a) {
+  prefs.begin("sppiro", false);
+  char k[12];
+  sprintf(k, "caln%d", a);
+  prefs.putInt(k, calN[a]);
+  for (int i = 0; i < calN[a]; i++) {
+    sprintf(k, "cc%d_%d", a, i);
+    prefs.putLong(k, calCnt[a][i]);
+    sprintf(k, "cd%d_%d", a, i);
+    prefs.putFloat(k, calDia[a][i]);
+  }
+  prefs.end();
+}
+
+void printSettings() {
+  Serial.println("Saved settings:");
+  for (int a = 0; a < 2; a++) {
+    Serial.printf("  %s legs open with: %s   open limit: %ld counts   cal points: %d\n", ANAME[a],
+                  openFwd[a] < 0 ? "NOT SET" : (openFwd[a] ? "forward (f)" : "reverse (r)"), maxOpen[a],
+                  calN[a]);
+    for (int i = 0; i < calN[a]; i++) {
+      Serial.printf("      %ld counts = %.1f mm\n", calCnt[a][i], calDia[a][i]);
+    }
+  }
+  Serial.printf("  actuator extends with: %s\n", actExtendFwd ? "forward" : "reverse");
+  Serial.printf("  normal pipe: %s", pipeNominal > 0 ? "" : "auto\n");
+  if (pipeNominal > 0) {
+    Serial.printf("%.1f mm\n", pipeNominal);
+  }
+  Serial.printf("  distance sensor offsets: %.1f %.1f %.1f %.1f mm\n", tofOffset[0], tofOffset[1],
+                tofOffset[2], tofOffset[3]);
+}
+
+Res legsMove(int a, int dir, long limitPos, bool homing) {
+  if (openFwd[a] < 0) {
+    Serial.printf("Set the %s open direction first (setopen)\n", ANAME[a]);
+    return MV_I2C;
+  }
+  int cmd = ((dir > 0) == (openFwd[a] == 1)) ? 1 : -1;
+  uint32_t e0 = encEdges[a], eWin = e0;
+  long p0 = legPos[a];
+  unsigned long t0 = millis(), tWin = t0;
+  if (!drive(a, cmd)) {
+    drive(a, 0);
+    return MV_I2C;
+  }
+  Res r = MV_TIMEOUT;
+  while (millis() - t0 < LEG_TIMEOUT_MS) {
+    legPos[a] = p0 + dir * (long)(encEdges[a] - e0);
+    if (dir > 0 && legPos[a] >= limitPos) {
+      r = MV_LIMIT;
+      break;
+    }
+    if (dir < 0 && !homing && legPos[a] <= limitPos) {
+      r = MV_OK;
+      break;
+    }
+    if (dir < 0 && homing && (long)(encEdges[a] - e0) > limitPos) {
+      r = MV_LIMIT;
+      break;
+    }
+    if (millis() - tWin >= STALL_WIN_MS) {
+      if (millis() - t0 > STALL_GRACE_MS && encEdges[a] - eWin < STALL_EDGES) {
+        r = MV_STALL;
+        break;
+      }
+      eWin = encEdges[a];
+      tWin = millis();
+    }
+    if (abortCheck()) {
+      r = MV_ABORT;
+      break;
+    }
+    delay(2);
+  }
+  drive(a, 0);
+  delay(40);
+  legPos[a] = p0 + dir * (long)(encEdges[a] - e0);
+  return r;
+}
+
+bool homeLegs(int a) {
+  Serial.printf("Homing %s legs (closing until they stop)...\n", ANAME[a]);
+  Res r = legsMove(a, -1, maxOpen[a] + 200, true);
+  if (r == MV_STALL) {
+    legPos[a] = 0;
+    homed[a] = true;
+    gripped[a] = false;
+    Serial.printf("  %s legs closed, count = 0\n", ANAME[a]);
+    return true;
+  }
+  Serial.printf("  %s homing failed (%s). ", ANAME[a], RNAME[r]);
+  if (r == MV_LIMIT) {
+    Serial.print("Legs never stopped -> open direction is probably wrong (check setopen).");
+  }
+  if (r == MV_TIMEOUT) {
+    Serial.print("Motor did not move or never stopped -> check VM power / encoder wires.");
+  }
+  Serial.println();
+  return false;
+}
+
+bool grip(int a) {
+  if (!homed[a]) {
+    Serial.printf("%s legs not homed. Type home first.\n", ANAME[a]);
+    return false;
+  }
+  Res r = legsMove(a, +1, maxOpen[a], false);
+  if (r == MV_STALL) {
+    gripped[a] = true;
+    gripCount[a] = legPos[a];
+    return true;
+  }
+  gripped[a] = false;
+  Serial.printf("  %s GRIP FAILED (%s at %ld counts)%s\n", ANAME[a], RNAME[r], legPos[a],
+                r == MV_LIMIT ? " -> legs fully open but no wall: pipe too big or a hole" : "");
+  return false;
+}
+
+bool release(int a) {
+  if (!homed[a]) {
+    Serial.printf("%s legs not homed. Type home first.\n", ANAME[a]);
+    return false;
+  }
+  if (legPos[a] <= 0) {
+    gripped[a] = false;
+    return true;
+  }
+  Res r = legsMove(a, -1, 0, false);
+  gripped[a] = false;
+  if (r == MV_OK) {
+    return true;
+  }
+  if (r == MV_STALL && legPos[a] < maxOpen[a] / 4) {
+    legPos[a] = 0;
+    return true;
+  }
+  Serial.printf("  %s RELEASE problem (%s at %ld counts)\n", ANAME[a], RNAME[r], legPos[a]);
+  return false;
+}
+
+float legDia(int a, long cnt) {
+  int n = calN[a];
+  if (n < 2 || cnt < 0) {
+    return NAN;
+  }
+
+  int i = 0;
+  while (i < n - 2 && cnt > calCnt[a][i + 1]) {
+    i++;
+  }
+  long c0 = calCnt[a][i], c1 = calCnt[a][i + 1];
+  if (c1 == c0) {
+    return calDia[a][i];
+  }
+  return calDia[a][i] + (calDia[a][i + 1] - calDia[a][i]) * (float)(cnt - c0) / (float)(c1 - c0);
+}
+
+void addCalPoint(int a, long cnt, float dia) {
+  int n = calN[a];
+  for (int i = 0; i < n; i++) {
+    if (fabs(calDia[a][i] - dia) < 2.0) {
+      for (int j = i; j < n - 1; j++) {
+        calCnt[a][j] = calCnt[a][j + 1];
+        calDia[a][j] = calDia[a][j + 1];
+      }
+      n--;
+      break;
+    }
+  }
+  if (n >= CAL_MAX) {
+    Serial.println("  table full - type calclear first");
+    return;
+  }
+  int k = n;
+  while (k > 0 && calCnt[a][k - 1] > cnt) {
+    calCnt[a][k] = calCnt[a][k - 1];
+    calDia[a][k] = calDia[a][k - 1];
+    k--;
+  }
+  calCnt[a][k] = cnt;
+  calDia[a][k] = dia;
+  calN[a] = n + 1;
+  saveCal(a);
+  Serial.printf("  %s: %ld counts = %.1f mm saved (%d points)\n", ANAME[a], cnt, dia, calN[a]);
+}
+
+constexpr float ACT_TOL = 0.6;
+constexpr float ACT_LEAD = 0.4;
+
+Res actMoveTo(float target, bool allowFlip) {
+  target = constrain(target, 0.5f, 49.5f);
+  float p0 = actMM();
+  if (isnan(p0)) {
+    Serial.println("  PCF8591 (actuator pot) not answering");
+    return MV_I2C;
+  }
+  if (fabs(p0 - target) <= ACT_TOL) {
+    return MV_OK;
+  }
+  int dir = (target > p0) ? 1 : -1;
+  int cmd = ((dir > 0) == actExtendFwd) ? 1 : -1;
+  if (!drive(ACT, cmd)) {
+    drive(ACT, 0);
+    return MV_I2C;
+  }
+  unsigned long t0 = millis(), tProg = t0;
+  float pProg = p0, p = p0;
+  bool dirChecked = false;
+  Res r = MV_TIMEOUT;
+  while (millis() - t0 < 9000) {
+    p = actMM();
+    if (isnan(p)) {
+      r = MV_I2C;
+      break;
+    }
+    if (!dirChecked && millis() - t0 > 400) {
+      dirChecked = true;
+      if ((p - p0) * dir < -0.8) {
+        drive(ACT, 0);
+        delay(150);
+        if (!allowFlip) {
+          r = MV_STALL;
+          break;
+        }
+        actExtendFwd = !actExtendFwd;
+        prefs.begin("sppiro", false);
+        prefs.putBool("actfwd", actExtendFwd);
+        prefs.end();
+        Serial.println("  (actuator direction learned and saved)");
+        return actMoveTo(target, false);
+      }
+    }
+    if ((dir > 0 && p >= target - ACT_LEAD) || (dir < 0 && p <= target + ACT_LEAD)) {
+      r = MV_OK;
+      break;
+    }
+    if (fabs(p - pProg) > 0.6) {
+      pProg = p;
+      tProg = millis();
+    }
+    if (millis() - tProg > 800) {
+      r = MV_STALL;
+      break;
+    }
+    if (abortCheck()) {
+      r = MV_ABORT;
+      break;
+    }
+    delay(5);
+  }
+  drive(ACT, 0);
+  return r;
+}
+
+int xsBit(int i) {
+  return 7 - i;
+}
+
+void tofInit() {
+  for (int i = 0; i < 4; i++) {
+    headByte &= ~(1 << xsBit(i));
+  }
+  pcfWrite(PCF_HEAD, headByte);
+  delay(20);
+  for (int i = 0; i < 4; i++) {
+    headByte |= (1 << xsBit(i));
+    pcfWrite(PCF_HEAD, headByte);
+    delay(15);
+    tof[i].setBus(&Wire);
+    tof[i].setTimeout(300);
+    if (tof[i].init()) {
+      tof[i].setAddress(TOF_ADDR0 + i);
+      tof[i].setMeasurementTimingBudget(50000);
+      tofOk[i] = true;
+    } else {
+      tofOk[i] = false;
+      headByte &= ~(1 << xsBit(i));
+      pcfWrite(PCF_HEAD, headByte);
+    }
+  }
+  for (int i = 0; i < 4; i++) {
+    for (int j = 0; j < 4; j++) {
+      if (i != j && abs(((TOF_ANGLE[j] - TOF_ANGLE[i]) % 360 + 360) % 360 - 180) < 20) {
+        tofPair[i] = j;
+      }
+    }
+  }
+}
+
+float tofRead(int i, bool raw, int samples) {
+  if (!tofOk[i]) {
+    return NAN;
+  }
+  float s = 0;
+  int n = 0;
+  for (int k = 0; k < samples; k++) {
+    uint16_t d = tof[i].readRangeSingleMillimeters();
+    if (tof[i].timeoutOccurred() || d >= 2000) {
+      continue;
+    }
+    s += d;
+    n++;
+  }
+  if (n == 0) {
+    return NAN;
+  }
+  return s / n + (raw ? 0 : tofOffset[i]);
+}
+
+void imuInit() {
+  imuOk = bno.begin_I2C(0x4A, &Wire) || bno.begin_I2C(0x4B, &Wire);
+  if (imuOk) {
+    bno.enableReport(SH2_GAME_ROTATION_VECTOR, I2C_HZ < 50000 ? 100000 : 20000);
+  }
+}
+
+int imuUpdate() {
+  if (!imuOk) {
+    return 0;
+  }
+  if (bno.wasReset()) {
+    bno.enableReport(SH2_GAME_ROTATION_VECTOR, I2C_HZ < 50000 ? 100000 : 20000);
+  }
+  int got = 0;
+  for (int k = 0; k < 8; k++) {
+    if (!bno.getSensorEvent(&imuVal)) {
+      break;
+    }
+    got++;
+    if (imuVal.sensorId != SH2_GAME_ROTATION_VECTOR) {
+      continue;
+    }
+    float r = imuVal.un.gameRotationVector.real, i = imuVal.un.gameRotationVector.i;
+    float j = imuVal.un.gameRotationVector.j, q = imuVal.un.gameRotationVector.k;
+    yawDeg = atan2(2 * (r * q + i * j), 1 - 2 * (j * j + q * q)) * 57.2958;
+    pitchDeg = asin(constrain(2 * (r * j - q * i), -1.0f, 1.0f)) * 57.2958;
+    rollDeg = atan2(2 * (r * i + j * q), 1 - 2 * (i * i + j * j)) * 57.2958;
+  }
+  return got;
+}
+
+void imuFresh() {
+  if (!imuOk) {
+    return;
+  }
+  unsigned long t = millis();
+  while (millis() - t < 2000) {
+    if (imuUpdate() == 0 && millis() - t > 200) {
+      break;
+    }
+    delay(5);
+  }
+}
+
+constexpr const char* LOGFILE = "/sppiro_log.csv";
+constexpr const char* CSV_HEAD =
+    "step,dist_mm,stroke_mm,T1_mm,T2_mm,T3_mm,T4_mm,D_13,D_24,D_tof,D_head,D_tail,head_cnt,tail_cnt,pitch,"
+    "roll,yaw,bat_V,flags";
+
+void sdInit() {
+  sdOk = SD.begin(SD_CS);
+  if (!sdOk) {
+    return;
+  }
+  File f = SD.open(LOGFILE, FILE_APPEND);
+  if (!f) {
+    sdOk = false;
+    return;
+  }
+  f.printf("# new run, uptime %lu ms\n", millis());
+  f.println(CSV_HEAD);
+  f.close();
+}
+
+void logLine(const String& s) {
+  Serial.println(s);
+  if (!sdOk) {
+    return;
+  }
+  File f = SD.open(LOGFILE, FILE_APPEND);
+  if (f) {
+    f.println(s);
+    f.close();
+  }
+}
+
+String fmt(float v) {
+  return isnan(v) ? String("") : String(v, 1);
+}
+
+void measureAndLog(float stroke) {
+  float d[4];
+  for (int i = 0; i < 4; i++) {
+    d[i] = tofRead(i);
+  }
+
+  float Dp[2] = {NAN, NAN};
+  int np = 0;
+  bool used[4] = {false, false, false, false};
+  for (int i = 0; i < 4 && np < 2; i++) {
+    int j = tofPair[i];
+    if (j < 0 || used[i]) {
+      continue;
+    }
+    used[i] = used[j] = true;
+    if (!isnan(d[i]) && !isnan(d[j])) {
+      Dp[np] = d[i] + d[j] + 2 * TOF_FACE_R;
+    }
+    np++;
+  }
+  float Dtof = NAN;
+  if (!isnan(Dp[0]) && !isnan(Dp[1])) {
+    Dtof = (Dp[0] + Dp[1]) / 2;
+  } else if (!isnan(Dp[0])) {
+    Dtof = Dp[0];
+  } else if (!isnan(Dp[1])) {
+    Dtof = Dp[1];
+  }
+
+  float Dh = legDia(HEAD, gripCount[HEAD]);
+  float Dt = legDia(TAIL, gripCount[TAIL]);
+  imuFresh();
+  float bat = batteryV();
+
+  float nom = pipeNominal;
+  if (nom <= 0) {
+    float now = !isnan(Dtof) ? Dtof : Dh;
+    if (autoN < 3 && !isnan(now)) {
+      autoSum += now;
+      autoN++;
+    }
+    if (autoN > 0) {
+      nom = autoSum / autoN;
+    }
+  }
+
+  String flags = "";
+  if (nom > 0) {
+    float expect = nom / 2 - TOF_FACE_R;
+    for (int i = 0; i < 4; i++) {
+      if (!tofOk[i]) {
+        continue;
+      }
+      if (isnan(d[i])) {
+        flags += "T" + String(i + 1) + ":NO_ECHO ";
+      } else if (d[i] < expect - FAULT_MM) {
+        flags += "T" + String(i + 1) + ":BUMP ";
+      } else if (d[i] > expect + FAULT_MM) {
+        flags += "T" + String(i + 1) + ":HOLE ";
+      }
+    }
+    if (!isnan(Dtof) && fabs(Dtof - nom) > DIA_MM) {
+      flags += "DIA_TOF ";
+    }
+    if (!isnan(Dh) && fabs(Dh - nom) > DIA_MM) {
+      flags += "DIA_HEAD ";
+    }
+  }
+  if (!isnan(pitchDeg) && !isnan(prevPitch) && fabs(pitchDeg - prevPitch) > SLOPE_DEG) {
+    flags += "SLOPE ";
+  }
+  if (!isnan(yawDeg) && !isnan(prevYaw) && fabs(wrap180(yawDeg - prevYaw)) > TURN_DEG) {
+    flags += "TURN ";
+  }
+  if (!isnan(bat) && bat > BAT_NONE && bat < BAT_WARN) {
+    flags += "BAT_LOW ";
+  }
+  if (!isnan(pitchDeg)) {
+    prevPitch = pitchDeg;
+  }
+  if (!isnan(yawDeg)) {
+    prevYaw = yawDeg;
+  }
+  flags.trim();
+
+  String s = String(stepNo) + "," + fmt(distMM) + "," + fmt(stroke) + ",";
+  for (int i = 0; i < 4; i++) {
+    s += fmt(d[i]) + ",";
+  }
+  s += fmt(Dp[0]) + "," + fmt(Dp[1]) + "," + fmt(Dtof) + "," + fmt(Dh) + "," + fmt(Dt) + ",";
+  s += String(gripCount[HEAD]) + "," + String(gripCount[TAIL]) + ",";
+  s += fmt(pitchDeg) + "," + fmt(rollDeg) + "," + fmt(yawDeg) + "," + String(bat, 2) + "," + flags;
+  logLine(s);
+}
+
+bool batteryOkToWalk() {
+  float v = batteryV();
+  if (isnan(v)) {
+    Serial.println("PCF8591 not answering - cannot read battery");
+    return false;
+  }
+  if (v < BAT_NONE) {
+    Serial.printf("No battery (%.2f V). Connect the battery and switch it on.\n", v);
+    return false;
+  }
+  if (v < BAT_STOP) {
+    Serial.printf("Battery too low (%.2f V). Charge it.\n", v);
+    return false;
+  }
+  return true;
+}
+
+bool readyToWalk() {
+  if (!homed[HEAD] || !homed[TAIL]) {
+    Serial.println("Legs not homed. Type home first.");
+    return false;
+  }
+  return batteryOkToWalk();
+}
+
+void stopWalk(const char* why) {
+  allStop();
+  logLine(String("# STOPPED at step ") + stepNo + ": " + why);
+}
+
+bool prepare() {
+  if (!gripped[HEAD] && !grip(HEAD)) {
+    return false;
+  }
+  float p = actMM();
+  if (isnan(p)) {
+    return false;
+  }
+  if (p > ACT_MIN_MM + 1.0) {
+    if (gripped[TAIL] && !release(TAIL)) {
+      return false;
+    }
+    if (actMoveTo(ACT_MIN_MM) != MV_OK) {
+      return false;
+    }
+  }
+  return gripped[TAIL] || grip(TAIL);
+}
+
+bool stepForward() {
+  if (!gripped[TAIL] && !grip(TAIL)) {
+    stopWalk("tail could not grip");
+    return false;
+  }
+  if (!release(HEAD)) {
+    stopWalk("head could not release");
+    return false;
+  }
+  float s0 = actMM();
+  Res r = actMoveTo(ACT_MAX_MM);
+  float s1 = actMM(), stroke = s1 - s0;
+  if (r == MV_ABORT) {
+    grip(HEAD);
+    stopWalk("stopped by user");
+    return false;
+  }
+  distMM += stroke;
+  if (r != MV_OK || stroke < 0.7 * (ACT_MAX_MM - s0)) {
+    grip(HEAD);
+    stepNo++;
+    measureAndLog(stroke);
+    stopWalk("BLOCKED: head could not move forward");
+    return false;
+  }
+  if (!grip(HEAD)) {
+    stepNo++;
+    measureAndLog(stroke);
+    stopWalk("NO_GRIP at head");
+    return false;
+  }
+  stepNo++;
+  measureAndLog(stroke);
+  if (!release(TAIL)) {
+    stopWalk("tail could not release");
+    return false;
+  }
+  float s2 = actMM();
+  r = actMoveTo(ACT_MIN_MM);
+  float s3 = actMM();
+  if (r == MV_ABORT) {
+    grip(TAIL);
+    stopWalk("stopped by user");
+    return false;
+  }
+  if (r != MV_OK || (s2 - s3) < 0.7 * (s2 - ACT_MIN_MM)) {
+    grip(TAIL);
+    stopWalk("BLOCKED: tail could not follow");
+    return false;
+  }
+  if (!grip(TAIL)) {
+    stopWalk("NO_GRIP at tail");
+    return false;
+  }
+  return true;
+}
+
+bool stepBackward() {
+  if (!gripped[HEAD] && !grip(HEAD)) {
+    stopWalk("head could not grip");
+    return false;
+  }
+  if (!release(TAIL)) {
+    stopWalk("tail could not release");
+    return false;
+  }
+  Res r = actMoveTo(ACT_MAX_MM);
+  if (r == MV_ABORT) {
+    grip(TAIL);
+    stopWalk("stopped by user");
+    return false;
+  }
+  if (r != MV_OK) {
+    grip(TAIL);
+    stopWalk("BLOCKED: tail could not move back");
+    return false;
+  }
+  if (!grip(TAIL)) {
+    stopWalk("NO_GRIP at tail");
+    return false;
+  }
+  if (!release(HEAD)) {
+    stopWalk("head could not release");
+    return false;
+  }
+  float s0 = actMM();
+  r = actMoveTo(ACT_MIN_MM);
+  float s1 = actMM(), stroke = s0 - s1;
+  if (r == MV_ABORT) {
+    grip(HEAD);
+    stopWalk("stopped by user");
+    return false;
+  }
+  distMM -= stroke;
+  if (r != MV_OK) {
+    grip(HEAD);
+    stopWalk("BLOCKED: head could not move back");
+    return false;
+  }
+  if (!grip(HEAD)) {
+    stopWalk("NO_GRIP at head");
+    return false;
+  }
+  stepNo++;
+  measureAndLog(-stroke);
+  return true;
+}
+
+void walk(int steps, bool forward) {
+  if (!readyToWalk()) {
+    return;
+  }
+  stopNow = false;
+  Serial.printf("Walking %s, %s. Type x + Enter to STOP.\n", forward ? "forward" : "backward",
+                steps == 0 ? "until stopped" : (String(steps) + " steps").c_str());
+  if (!prepare()) {
+    stopWalk("could not get into start position");
+    return;
+  }
+  Serial.println(CSV_HEAD);
+  for (int n = 0; steps == 0 || n < steps; n++) {
+    if (abortCheck()) {
+      stopWalk("stopped by user");
+      return;
+    }
+    if (!batteryOkToWalk()) {
+      stopWalk("battery");
+      return;
+    }
+    bool ok = forward ? stepForward() : stepBackward();
+    if (!ok) {
+      return;
+    }
+    delay(300);
+  }
+  allStop();
+  Serial.printf("Done. Distance %.1f mm in %ld steps.\n", distMM, stepNo);
+}
+
+void scanBus() {
+  Serial.println("I2C scan:");
+  int n = 0;
+  for (uint8_t a = 1; a < 127; a++) {
+    if (!devPresent(a)) {
+      continue;
+    }
+    n++;
+    const char* name = "unknown";
+    if (a == PCF_HEAD) {
+      name = "head PCF8574";
+    } else if (a == PCF_TAIL) {
+      name = "tail PCF8574";
+    } else if (a == PCF_ADC) {
+      name = "PCF8591 (pot + battery)";
+    } else if (a == 0x4A || a == 0x4B) {
+      name = "BNO085 IMU";
+    } else if (a >= TOF_ADDR0 && a < TOF_ADDR0 + 4) {
+      name = "VL53L0X distance sensor";
+    } else if (a == 0x29) {
+      name = "VL53L0X at default address (not set up)";
+    }
+    Serial.printf("  0x%02X  %s\n", a, name);
+  }
+  if (!n) {
+    Serial.println("  nothing found: check SDA (D4), SCL (D5), 3V3 and GND");
+  }
+}
+
+void printStatus() {
+  Serial.println("----- STATUS -----");
+  Serial.printf("head PCF8574 0x23: %s\n", devPresent(PCF_HEAD) ? "OK" : "MISSING");
+  Serial.printf("tail PCF8574 0x27: %s\n", devPresent(PCF_TAIL) ? "OK" : "MISSING (link cable?)");
+  Serial.printf("PCF8591      0x48: %s\n", devPresent(PCF_ADC) ? "OK" : "MISSING (link cable?)");
+  Serial.printf("BNO085 IMU       : %s\n", imuOk ? "OK" : "MISSING");
+  for (int i = 0; i < 4; i++) {
+    float d = tofRead(i, false, 1);
+    Serial.printf("distance sensor %d (0x%02X): %s", i + 1, TOF_ADDR0 + i, tofOk[i] ? "OK" : "MISSING");
+    if (tofOk[i]) {
+      Serial.printf("   %s mm", isnan(d) ? "no echo" : String(d, 0).c_str());
+    }
+    Serial.println();
+  }
+  int raw = readAdc(0);
+  Serial.printf("actuator: %.1f mm (pot raw %d)\n", actMM(), raw);
+  float v = batteryV();
+  Serial.printf("battery : %.2f V %s\n", v,
+                isnan(v) ? "" : (v < BAT_NONE ? "(no battery / switch off)" : (v < BAT_WARN ? "(LOW)" : "")));
+  for (int a = 0; a < 2; a++) {
+    Serial.printf("%s legs: count %ld  %s  %s  (encoder edges total %lu)\n", ANAME[a], legPos[a],
+                  homed[a] ? "homed" : "NOT homed", gripped[a] ? "GRIPPED" : "", (unsigned long)encEdges[a]);
+  }
+  imuFresh();
+  Serial.printf("IMU: pitch %.1f  roll %.1f  yaw %.1f deg\n", pitchDeg, rollDeg, yawDeg);
+  Serial.printf("SD card: %s\n", sdOk ? "OK (logging to /sppiro_log.csv)" : "none");
+  printSettings();
+}
+
+void watchLine() {
+  imuUpdate();
+  Serial.printf(
+      "act %5.1f mm | bat %4.2f V | T1 %s T2 %s T3 %s T4 %s | head %ld tail %ld | pitch %5.1f roll %6.1f yaw "
+      "%6.1f\n",
+      actMM(), batteryV(), fmt(tofRead(0, false, 1)).c_str(), fmt(tofRead(1, false, 1)).c_str(),
+      fmt(tofRead(2, false, 1)).c_str(), fmt(tofRead(3, false, 1)).c_str(), legPos[HEAD], legPos[TAIL],
+      pitchDeg, rollDeg, yawDeg);
+}
+
+void jog(int m, int cmd, int ms) {
+  ms = constrain(ms, 20, 1500);
+  if (m == ACT) {
+    float p0 = actMM();
+    drive(ACT, cmd);
+    delay(ms);
+    drive(ACT, 0);
+    delay(100);
+    Serial.printf("actuator %s %d ms: %.1f -> %.1f mm\n", cmd > 0 ? "forward" : "reverse", ms, p0, actMM());
+    return;
+  }
+  uint32_t e0 = encEdges[m];
+  drive(m, cmd);
+  delay(ms);
+  drive(m, 0);
+  delay(60);
+  long moved = encEdges[m] - e0;
+  if (openFwd[m] >= 0) {
+    legPos[m] += ((cmd > 0) == (openFwd[m] == 1) ? 1 : -1) * moved;
+  }
+  Serial.printf("%s motor %s %d ms: %ld encoder edges", ANAME[m], cmd > 0 ? "forward" : "reverse", ms, moved);
+  if (openFwd[m] >= 0) {
+    Serial.printf("  -> leg count now %ld", legPos[m]);
+  }
+  Serial.println();
+  if (moved == 0) {
+    Serial.println("  0 edges: no VM power, motor wires, or encoder wires (C1/C2, VCC, GND)");
+  }
+  if (openFwd[m] < 0) {
+    Serial.printf("  Did the legs open? yes -> setopen %c %c   no (closed) -> setopen %c %c\n",
+                  m == HEAD ? 'h' : 't', cmd > 0 ? 'f' : 'r', m == HEAD ? 'h' : 't', cmd > 0 ? 'r' : 'f');
+  }
+}
+
+void help() {
+  Serial.println(
+      F("\n===== COMMANDS (type, then Enter) =====\n"
+        " status            check every part, show all readings\n"
+        " scan              I2C scan\n"
+        " watch             live readings on/off\n"
+        " settings          show saved settings\n"
+        "-- motor tests --\n"
+        " hf / hr [ms]      head motor forward / reverse (default 150 ms)\n"
+        " tf / tr [ms]      tail motor forward / reverse\n"
+        " ho / hc / to / tc [ms]   head/tail legs open / close a little (after setopen)\n"
+        " af / ar [ms]      actuator forward / reverse (default 500 ms)\n"
+        "-- setup (saved) --\n"
+        " setopen h f|r     which direction opens the head legs (same with t for tail)\n"
+        " home              close both legs until they stop, counts = 0\n"
+        " setmax h|t        save the current leg count as the fully-open limit\n"
+        " cal <mm>          both anchors gripped in a pipe of <mm>: save leg diameter point\n"
+        " calclear          delete leg diameter points\n"
+        " tofcal <mm>       head gripped in a pipe of <mm>: zero the 4 distance sensors\n"
+        " pipe <mm>         normal pipe size for fault flags (0 = auto)\n"
+        " reset             delete all saved settings\n"
+        "-- moving --\n"
+        " grip h|t  rel h|t  open/close legs on the wall\n"
+        " act <mm>          move actuator to <mm> (0..50)\n"
+        " go [n]            walk forward n steps (0 = until stopped)\n"
+        " back [n]          walk backward n steps\n"
+        " zero              distance and step counter back to 0\n"
+        " x                 STOP while moving (any letter + Enter)\n"));
+}
+
+int anchorArg(const String& s) {
+  if (s.startsWith("h")) {
+    return HEAD;
+  }
+  if (s.startsWith("t")) {
+    return TAIL;
+  }
+  return -1;
+}
+
+void runCommand(String line) {
+  line.trim();
+  line.toLowerCase();
+  if (line.length() == 0) {
+    return;
+  }
+  int sp = line.indexOf(' ');
+  String cmd = sp < 0 ? line : line.substring(0, sp);
+  String arg = sp < 0 ? "" : line.substring(sp + 1);
+  arg.trim();
+  stopNow = false;
+
+  if (cmd == "help" || cmd == "?") {
+    help();
+  } else if (cmd == "status") {
+    printStatus();
+  } else if (cmd == "scan") {
+    scanBus();
+  } else if (cmd == "settings") {
+    printSettings();
+  } else if (cmd == "watch") {
+    watchOn = !watchOn;
+    Serial.println(watchOn ? "watch ON (type watch to stop)" : "watch OFF");
+  } else if (cmd == "x" || cmd == "stop") {
+    allStop();
+    Serial.println("stopped");
+  } else if (cmd == "hf") {
+    jog(HEAD, +1, arg.length() ? arg.toInt() : 150);
+  } else if (cmd == "hr") {
+    jog(HEAD, -1, arg.length() ? arg.toInt() : 150);
+  } else if (cmd == "tf") {
+    jog(TAIL, +1, arg.length() ? arg.toInt() : 150);
+  } else if (cmd == "tr") {
+    jog(TAIL, -1, arg.length() ? arg.toInt() : 150);
+  } else if (cmd == "af") {
+    jog(ACT, +1, arg.length() ? arg.toInt() : 500);
+  } else if (cmd == "ar") {
+    jog(ACT, -1, arg.length() ? arg.toInt() : 500);
+  } else if (cmd == "ho" || cmd == "hc" || cmd == "to" || cmd == "tc") {
+    int a = cmd[0] == 'h' ? HEAD : TAIL;
+    if (openFwd[a] < 0) {
+      Serial.println("Set the open direction first (setopen)");
+      return;
+    }
+    bool open = cmd[1] == 'o';
+    if (open && homed[a] && legPos[a] >= maxOpen[a] && maxOpen[a] != DEFAULT_MAX_OPEN) {
+      Serial.println("At the open limit.");
+      return;
+    }
+    int c = (open == (openFwd[a] == 1)) ? 1 : -1;
+    jog(a, c, arg.length() ? arg.toInt() : 150);
+  } else if (cmd == "setopen") {
+    int a = anchorArg(arg);
+    char d = arg.length() >= 3 ? arg[arg.length() - 1] : '?';
+    if (a < 0 || (d != 'f' && d != 'r')) {
+      Serial.println("use: setopen h f   (h/t, f/r)");
+      return;
+    }
+    openFwd[a] = (d == 'f') ? 1 : 0;
+    prefs.begin("sppiro", false);
+    prefs.putInt(a == HEAD ? "open0" : "open1", openFwd[a]);
+    prefs.end();
+    homed[a] = false;
+    Serial.printf("%s legs open with %s. Saved. Now type home.\n", ANAME[a],
+                  d == 'f' ? "forward" : "reverse");
+  } else if (cmd == "home") {
+    if (arg.length()) {
+      int a = anchorArg(arg);
+      if (a >= 0) {
+        homeLegs(a);
+      }
+    } else {
+      homeLegs(HEAD);
+      homeLegs(TAIL);
+    }
+  } else if (cmd == "setmax") {
+    int a = anchorArg(arg);
+    if (a < 0) {
+      Serial.println("use: setmax h  or  setmax t");
+      return;
+    }
+    if (!homed[a] || legPos[a] < 50) {
+      Serial.println("Home first, then open the legs fully with ho / to");
+      return;
+    }
+    maxOpen[a] = legPos[a];
+    prefs.begin("sppiro", false);
+    prefs.putLong(a == HEAD ? "max0" : "max1", maxOpen[a]);
+    prefs.end();
+    Serial.printf("%s open limit = %ld counts. Saved.\n", ANAME[a], maxOpen[a]);
+  } else if (cmd == "grip" || cmd == "rel") {
+    int a = anchorArg(arg);
+    if (a < 0) {
+      Serial.println("use: grip h / grip t / rel h / rel t");
+      return;
+    }
+    bool ok = (cmd == "grip") ? grip(a) : release(a);
+    Serial.printf("%s %s: %s, count %ld", ANAME[a], cmd == "grip" ? "grip" : "release", ok ? "OK" : "FAILED",
+                  legPos[a]);
+    if (cmd == "grip" && ok) {
+      float D = legDia(a, legPos[a]);
+      if (!isnan(D)) {
+        Serial.printf("  pipe ~ %.1f mm", D);
+      }
+    }
+    Serial.println();
+  } else if (cmd == "act") {
+    if (!arg.length()) {
+      Serial.printf("actuator at %.1f mm\n", actMM());
+      return;
+    }
+    Res r = actMoveTo(arg.toFloat());
+    Serial.printf("actuator: %s, now %.1f mm\n", RNAME[r], actMM());
+  } else if (cmd == "cal") {
+    float D = arg.toFloat();
+    if (D < 50 || D > 250) {
+      Serial.println("use: cal 100   (pipe inside diameter in mm)");
+      return;
+    }
+    if (!gripped[HEAD] && !gripped[TAIL]) {
+      Serial.println("Grip first (grip h, grip t) in that pipe");
+      return;
+    }
+    for (int a = 0; a < 2; a++) {
+      if (gripped[a]) {
+        addCalPoint(a, legPos[a], D);
+      }
+    }
+  } else if (cmd == "calclear") {
+    calN[HEAD] = calN[TAIL] = 0;
+    saveCal(HEAD);
+    saveCal(TAIL);
+    Serial.println("leg diameter points deleted");
+  } else if (cmd == "tofcal") {
+    float D = arg.toFloat();
+    if (D < 50 || D > 250) {
+      Serial.println("use: tofcal 100");
+      return;
+    }
+    float expect = D / 2 - TOF_FACE_R;
+    prefs.begin("sppiro", false);
+    for (int i = 0; i < 4; i++) {
+      float raw = tofRead(i, true, 10);
+      if (isnan(raw)) {
+        Serial.printf("  sensor %d: no reading, offset not changed\n", i + 1);
+        continue;
+      }
+      tofOffset[i] = expect - raw;
+      char k[8];
+      sprintf(k, "tofo%d", i);
+      prefs.putFloat(k, tofOffset[i]);
+      Serial.printf("  sensor %d: reads %.1f, should be %.1f -> offset %+.1f mm saved\n", i + 1, raw, expect,
+                    tofOffset[i]);
+    }
+    prefs.end();
+  } else if (cmd == "pipe") {
+    pipeNominal = max(0.0f, arg.toFloat());
+    prefs.begin("sppiro", false);
+    prefs.putFloat("pipe", pipeNominal);
+    prefs.end();
+    autoSum = 0;
+    autoN = 0;
+    if (pipeNominal > 0) {
+      Serial.printf("normal pipe = %.1f mm. Saved.\n", pipeNominal);
+    } else {
+      Serial.println("normal pipe = auto (average of the first 3 steps)");
+    }
+  } else if (cmd == "go") {
+    walk(arg.length() ? arg.toInt() : 1, true);
+  } else if (cmd == "back") {
+    walk(arg.length() ? arg.toInt() : 1, false);
+  } else if (cmd == "zero") {
+    distMM = 0;
+    stepNo = 0;
+    autoSum = 0;
+    autoN = 0;
+    prevPitch = prevYaw = NAN;
+    Serial.println("distance and steps = 0");
+  } else if (cmd == "reset") {
+    prefs.begin("sppiro", false);
+    prefs.clear();
+    prefs.end();
+    loadSettings();
+    homed[HEAD] = homed[TAIL] = false;
+    Serial.println("all saved settings deleted");
+  } else {
+    Serial.println("unknown command - type help");
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(2000);
+  Serial.println("\n===== SPPIRO v7 robot =====");
+
+  Wire.begin(D4, D5);
+  Wire.setClock(I2C_HZ);
+  Wire.setTimeOut(1000);
+
+  headByte = 0xFF;
+  tailByte = 0xFF;
+  pcfWrite(PCF_HEAD, headByte);
+  pcfWrite(PCF_TAIL, tailByte);
+
+  for (int a = 0; a < 2; a++) {
+    pinMode(ENC_PIN_A[a], INPUT_PULLUP);
+    pinMode(ENC_PIN_B[a], INPUT_PULLUP);
+  }
+  attachInterrupt(digitalPinToInterrupt(ENC_PIN_A[HEAD]), isrHead, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENC_PIN_A[TAIL]), isrTail, CHANGE);
+
+  loadSettings();
+  Serial.println("Starting distance sensors...");
+  tofInit();
+  Serial.println("Starting IMU...");
+  imuInit();
+  Wire.setClock(I2C_HZ);
+  sdInit();
+
+  printStatus();
+  if (openFwd[HEAD] < 0 || openFwd[TAIL] < 0) {
+    Serial.println("\n>>> First time: follow FIRST-TIME SETUP at the top of the code (start with hf). <<<");
+  }
+  help();
+
+  if (AUTO_WALK_STEPS > 0) {
+    Serial.printf("AUTO WALK in 10 s (%d steps). Press any key to cancel.\n", AUTO_WALK_STEPS);
+    unsigned long t = millis();
+    while (millis() - t < 10000) {
+      if (Serial.available()) {
+        while (Serial.available()) {
+          Serial.read();
+        }
+        Serial.println("auto walk cancelled");
+        return;
+      }
+      delay(50);
+    }
+    if (homeLegs(HEAD) && homeLegs(TAIL)) {
+      walk(AUTO_WALK_STEPS, true);
+    }
+  }
+}
+
+void loop() {
+  static String line;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (line.length()) {
+        runCommand(line);
+      }
+      line = "";
+    } else {
+      line += c;
+    }
+  }
+  if (watchOn) {
+    static unsigned long t = 0;
+    if (millis() - t > 500) {
+      t = millis();
+      watchLine();
+    }
+  } else {
+    imuUpdate();
+  }
+  delay(5);
+}
